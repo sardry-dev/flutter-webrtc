@@ -166,6 +166,11 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   private static final String FIELD_TRIAL_FORCE_PLAYOUT_DELAY =
           "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/";
 
+  // FlexFEC (flexfec-03) for video senders, opted into through the
+  // `enableFlexFec` initialize() option. Receiving FlexFEC needs no trial.
+  private static final String FIELD_TRIAL_FLEXFEC =
+          "WebRTC-FlexFEC-03/Enabled/WebRTC-FlexFEC-03-Advertised/Enabled/";
+
   private static boolean warpEnabled = false;
 
   public static class LogSink implements Loggable {
@@ -251,7 +256,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     mPeerConnectionObservers.clear();
   }
   private void initialize(boolean bypassVoiceProcessing, boolean androidUseHardwareAudioProcessing, int networkIgnoreMask, boolean forceSWCodec, List<String> forceSWCodecList,
-  @Nullable ConstraintsMap androidAudioConfiguration, Severity logSeverity, @Nullable Integer audioSampleRate, @Nullable Integer audioOutputSampleRate, boolean enableWARP, boolean zeroPlayoutDelay) {
+  @Nullable ConstraintsMap androidAudioConfiguration, Severity logSeverity, @Nullable Integer audioSampleRate, @Nullable Integer audioOutputSampleRate, boolean enableWARP, boolean zeroPlayoutDelay, boolean enableFlexFec) {
     if (mFactory != null) {
       return;
     }
@@ -269,6 +274,9 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     }
     if (zeroPlayoutDelay) {
       fieldTrials += FIELD_TRIAL_FORCE_PLAYOUT_DELAY;
+    }
+    if (enableFlexFec) {
+      fieldTrials += FIELD_TRIAL_FLEXFEC;
     }
     if (!fieldTrials.isEmpty()) {
       initializationOptionsBuilder.setFieldTrials(fieldTrials);
@@ -537,7 +545,14 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
           zeroPlayoutDelay = constraintsMap.getBoolean("zeroPlayoutDelay");
         }
 
-        initialize(enableBypassVoiceProcessing, androidUseHardwareAudioProcessing, networkIgnoreMask, forceSWCodec, forceSWCodecList, androidAudioConfiguration, logSeverity, audioSampleRate, audioOutputSampleRate, enableWARP, zeroPlayoutDelay);
+        // Let video senders negotiate FlexFEC. A field trial as well.
+        boolean enableFlexFec = false;
+        if (constraintsMap.hasKey("enableFlexFec")
+                && constraintsMap.getType("enableFlexFec") == ObjectType.Boolean) {
+          enableFlexFec = constraintsMap.getBoolean("enableFlexFec");
+        }
+
+        initialize(enableBypassVoiceProcessing, androidUseHardwareAudioProcessing, networkIgnoreMask, forceSWCodec, forceSWCodecList, androidAudioConfiguration, logSeverity, audioSampleRate, audioOutputSampleRate, enableWARP, zeroPlayoutDelay, enableFlexFec);
         result.success(null);
         break;
       }
@@ -546,6 +561,10 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         Map<String, Object> configuration = call.argument("configuration");
         String peerConnectionId = peerConnectionInit(new ConstraintsMap(configuration),
                 new ConstraintsMap((constraints)));
+        if (peerConnectionId == null) {
+          resultError("createPeerConnection", "Failed to create the peer connection, check the iceServers configuration", result);
+          break;
+        }
         ConstraintsMap res = new ConstraintsMap();
         res.putString("peerConnectionId", peerConnectionId);
         result.success(res.toMap());
@@ -1140,6 +1159,29 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         rtpSenderSetParameters(peerConnectionId, rtpSenderId, parameters, result);
         break;
       }
+      case "rtpSenderSetFecProtection": {
+        String peerConnectionId = call.argument("peerConnectionId");
+        String rtpSenderId = call.argument("rtpSenderId");
+        Map<String, Object> fecProtection = call.argument("fecProtection");
+        PeerConnectionObserver pco = mPeerConnectionObservers.get(peerConnectionId);
+        if (pco == null || pco.getPeerConnection() == null) {
+          resultError("rtpSenderSetFecProtection", "peerConnection is null", result);
+        } else {
+          pco.rtpSenderSetFecProtection(rtpSenderId, fecProtection, result);
+        }
+        break;
+      }
+      case "rtpSenderGetFecProtection": {
+        String peerConnectionId = call.argument("peerConnectionId");
+        String rtpSenderId = call.argument("rtpSenderId");
+        PeerConnectionObserver pco = mPeerConnectionObservers.get(peerConnectionId);
+        if (pco == null || pco.getPeerConnection() == null) {
+          resultError("rtpSenderGetFecProtection", "peerConnection is null", result);
+        } else {
+          pco.rtpSenderGetFecProtection(rtpSenderId, result);
+        }
+        break;
+      }
       case "rtpSenderReplaceTrack": {
         String peerConnectionId = call.argument("peerConnectionId");
         String rtpSenderId = call.argument("rtpSenderId");
@@ -1655,6 +1697,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     return conf;
   }
 
+  @Nullable
   public String peerConnectionInit(ConstraintsMap configuration, ConstraintsMap constraints) {
     String peerConnectionId = getNextStreamUUID();
     RTCConfiguration conf = parseRTCConfiguration(configuration);
@@ -1663,7 +1706,10 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
             = mFactory.createPeerConnection(
             conf,
             parseMediaConstraints(constraints),
-            observer);
+            new SafePeerConnectionObserver(observer));
+    if (peerConnection == null) {
+      return null;
+    }
     observer.setPeerConnection(peerConnection);
     mPeerConnectionObservers.put(peerConnectionId, observer);
     return peerConnectionId;
@@ -2301,22 +2347,29 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
   public void peerConnectionAddICECandidate(ConstraintsMap candidateMap, final String id,
                                             final Result result) {
-    boolean res = false;
     PeerConnection peerConnection = getPeerConnection(id);
-    if (peerConnection != null) {
-      int sdpMLineIndex = 0;
-      if (!candidateMap.isNull("sdpMLineIndex")) {
-        sdpMLineIndex = candidateMap.getInt("sdpMLineIndex");
-      }
-      IceCandidate candidate = new IceCandidate(
-          candidateMap.getString("sdpMid"),
-          sdpMLineIndex,
-          candidateMap.getString("candidate"));
-      res = peerConnection.addIceCandidate(candidate);
-    } else {
+    if (peerConnection == null) {
       resultError("peerConnectionAddICECandidate", "peerConnection is null", result);
+      return;
     }
-    result.success(res);
+    String sdp = candidateMap.getString("candidate");
+    boolean endOfCandidates = sdp == null || sdp.isEmpty();
+    if (endOfCandidates) {
+      result.success(true);
+      return;
+    }
+    if (candidateMap.isNull("sdpMid") && candidateMap.isNull("sdpMLineIndex")) {
+      resultError("peerConnectionAddICECandidate", "candidate is missing both sdpMid and sdpMLineIndex", result);
+      return;
+    }
+    result.success(peerConnection.addIceCandidate(toIceCandidate(candidateMap)));
+  }
+
+  static IceCandidate toIceCandidate(ConstraintsMap candidateMap) {
+    return new IceCandidate(
+        candidateMap.isNull("sdpMid") ? "" : candidateMap.getString("sdpMid"),
+        candidateMap.isNull("sdpMLineIndex") ? 0 : candidateMap.getInt("sdpMLineIndex"),
+        candidateMap.getString("candidate"));
   }
 
   public void peerConnectionGetStats(String trackId, String id, final Result result) {

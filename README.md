@@ -43,11 +43,19 @@ Additional platform/OS support from the other community
 
 Add `flutter_webrtc` as a [dependency in your pubspec.yaml file](https://flutter.io/using-packages/).
 
+### Transceiver IDs
+
+Treat `RTCRtpTransceiver.transceiverId` as an opaque identifier scoped to one peer connection. Its format varies by platform. On Android, iOS, macOS, and the web, the ID stays stable across negotiation and calls to `getTransceivers()`.
+
+Use `mid` to match a transceiver to an SDP media section. If the original object still has an empty `mid` after negotiation, call `getTransceivers()` and find the entry with the same `transceiverId` to read its assigned `mid`.
+
 ### iOS/macOS: Swift Package Manager
 
 The plugin supports both [Swift Package Manager](https://docs.flutter.dev/packages-and-plugins/swift-package-manager/for-app-developers) and CocoaPods on iOS and macOS. With Flutter 3.44 or later, Swift Package Manager is enabled by default and the plugin is consumed as a Swift package automatically. No project changes are needed.
 
-CocoaPods remains fully supported and is used when Swift Package Manager is disabled or on older Flutter versions. The Podfile notes below apply to CocoaPods projects only.
+CocoaPods remains supported and is used when Swift Package Manager is disabled or on older Flutter versions. The Podfile notes below apply to CocoaPods projects only.
+
+CocoaPods trunk has been read-only since December 2, 2026, so CocoaPods projects stay on `WebRTC-SDK` 150.7871.09, the last release published there. Newer WebRTC releases ship through Swift Package Manager only; to get them, keep Swift Package Manager enabled.
 
 ### iOS
 
@@ -78,6 +86,37 @@ post_install do |installer|
      end
   end
 end
+```
+
+### macOS
+
+Flutter macOS apps run in the App Sandbox by default. Add the following entries to both of your entitlements files, located in `<project root>/macos/Runner/DebugProfile.entitlements` and `<project root>/macos/Runner/Release.entitlements`:
+
+```xml
+<key>com.apple.security.network.client</key>
+<true/>
+<key>com.apple.security.network.server</key>
+<true/>
+```
+
+These entries allow your app to reach STUN/TURN servers and other peers (`network.client`) and to open the local sockets that peer connections use (`network.server`). The Flutter project template already adds `com.apple.security.network.server` to _DebugProfile.entitlements_ (don't add it twice), but not to _Release.entitlements_, so without these entries a connection may work in debug builds and fail in release builds.
+
+If your app uses the camera or microphone, also add the following to both entitlements files:
+
+```xml
+<key>com.apple.security.device.camera</key>
+<true/>
+<key>com.apple.security.device.microphone</key>
+<true/>
+```
+
+And add the following entry to your _Info.plist_ file, located in `<project root>/macos/Runner/Info.plist`:
+
+```xml
+<key>NSCameraUsageDescription</key>
+<string>$(PRODUCT_NAME) Camera Usage!</string>
+<key>NSMicrophoneUsageDescription</key>
+<string>$(PRODUCT_NAME) Microphone Usage!</string>
 ```
 
 ### Android

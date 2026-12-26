@@ -40,7 +40,7 @@ std::string transceiverDirectionString(RTCRtpTransceiverDirection direction) {
     case RTCRtpTransceiverDirection::kInactive:
       return "inactive";
     case RTCRtpTransceiverDirection::kStopped:
-      return "stoped";
+      return "stopped";
   }
   return "";
 }
@@ -180,16 +180,32 @@ EncodableMap rtpParametersToMap(
        encodings.std_vector()) {
     EncodableMap map;
     map[EncodableValue("active")] = EncodableValue(encoding->active());
-    map[EncodableValue("maxBitrate")] =
-        EncodableValue(encoding->max_bitrate_bps());
-    map[EncodableValue("minBitrate")] =
-        EncodableValue(encoding->min_bitrate_bps());
-    map[EncodableValue("maxFramerate")] =
-        EncodableValue(static_cast<int>(encoding->max_framerate()));
+    const std::string rid = encoding->rid().std_string();
+    if (!rid.empty()) {
+      map[EncodableValue("rid")] = EncodableValue(rid);
+    }
+    // The wrapper returns 0 for a limit that is not set. Leave it out, as on
+    // Android, so that setParameters() does not send it back as a real limit
+    // of 0. A maxFramerate of 0 stops the video.
+    if (encoding->max_bitrate_bps() != 0) {
+      map[EncodableValue("maxBitrate")] =
+          EncodableValue(encoding->max_bitrate_bps());
+    }
+    if (encoding->min_bitrate_bps() != 0) {
+      map[EncodableValue("minBitrate")] =
+          EncodableValue(encoding->min_bitrate_bps());
+    }
+    if (encoding->max_framerate() != 0) {
+      map[EncodableValue("maxFramerate")] =
+          EncodableValue(static_cast<int>(encoding->max_framerate()));
+    }
     map[EncodableValue("scaleResolutionDownBy")] =
         EncodableValue(encoding->scale_resolution_down_by());
-    map[EncodableValue("scalabilityMode")] =
-        EncodableValue(encoding->scalability_mode().std_string());
+    const std::string scalability_mode =
+        encoding->scalability_mode().std_string();
+    if (!scalability_mode.empty()) {
+      map[EncodableValue("scalabilityMode")] = EncodableValue(scalability_mode);
+    }
     map[EncodableValue("ssrc")] =
         EncodableValue(static_cast<int>(encoding->ssrc()));
     map[EncodableValue("priority")] =
@@ -550,7 +566,7 @@ RTCRtpTransceiverDirection FlutterPeerConnection::stringToTransceiverDirection(
     return RTCRtpTransceiverDirection::kSendOnly;
   } else if (0 == direction.compare("recvonly")) {
     return RTCRtpTransceiverDirection::kRecvOnly;
-  } else if (0 == direction.compare("stoped")) {
+  } else if (0 == direction.compare("stopped")) {
     return RTCRtpTransceiverDirection::kStopped;
   } else if (0 == direction.compare("inactive")) {
     return RTCRtpTransceiverDirection::kInactive;
@@ -794,10 +810,8 @@ scoped_refptr<RTCRtpParameters> FlutterPeerConnection::updateRtpParameters(
       if (!value.IsNull()) {
         param->set_rid(GetValue<std::string>(value));
       }
-      value = findEncodableValue(map, "ssrc");
-      if (!value.IsNull()) {
-        param->set_ssrc(GetValue<int>(value));
-      }
+      // The ssrc is not applied. It can't be changed, and WebRTC rejects the
+      // whole call when the value cached in Dart is not the current one.
       value = findEncodableValue(map, "maxBitrate");
       if (!value.IsNull()) {
         param->set_max_bitrate_bps(GetValue<int>(value));
@@ -882,6 +896,143 @@ void FlutterPeerConnection::RtpSenderSetParameters(
   result_ptr->Success(EncodableValue(map));
 }
 
+namespace {
+
+// Parses the map RTCRtpFecProtection.toMap() sends. Returns false and sets
+// `error` when a field has the wrong type or the mode is unknown.
+bool FecProtectionFromMap(const EncodableMap& map,
+                          scoped_refptr<RTCRtpFecProtection>& protection,
+                          std::string& error) {
+  const EncodableValue mode_value = findEncodableValue(map, "mode");
+  if (!TypeIs<std::string>(mode_value)) {
+    error = "mode is missing";
+    return false;
+  }
+  const std::string mode = GetValue<std::string>(mode_value);
+  RTCFecProtectionMode rtc_mode;
+  if (mode == "adaptive") {
+    rtc_mode = RTCFecProtectionMode::kAdaptive;
+  } else if (mode == "fixed") {
+    rtc_mode = RTCFecProtectionMode::kFixed;
+  } else if (mode == "minimum") {
+    rtc_mode = RTCFecProtectionMode::kMinimum;
+  } else if (mode == "disabled") {
+    rtc_mode = RTCFecProtectionMode::kDisabled;
+  } else {
+    error = "unknown mode " + mode;
+    return false;
+  }
+
+  protection = RTCRtpFecProtection::Create();
+  protection->set_mode(rtc_mode);
+  if (auto factor = maybeFindDouble(map, "protectionFactor")) {
+    protection->set_protection_factor(*factor);
+  }
+  if (auto factor = maybeFindDouble(map, "keyFrameProtectionFactor")) {
+    protection->set_key_frame_protection_factor(*factor);
+  }
+  const EncodableValue max_fec_frames = findEncodableValue(map, "maxFecFrames");
+  if (TypeIs<int32_t>(max_fec_frames)) {
+    protection->set_max_fec_frames(GetValue<int32_t>(max_fec_frames));
+  } else if (TypeIs<int64_t>(max_fec_frames)) {
+    protection->set_max_fec_frames(
+        static_cast<int>(GetValue<int64_t>(max_fec_frames)));
+  } else if (!max_fec_frames.IsNull()) {
+    error = "maxFecFrames is not an integer";
+    return false;
+  }
+  return true;
+}
+
+EncodableMap FecProtectionToMap(scoped_refptr<RTCRtpFecProtection> protection) {
+  EncodableMap map;
+  switch (protection->mode()) {
+    case RTCFecProtectionMode::kAdaptive:
+      map[EncodableValue("mode")] = EncodableValue("adaptive");
+      break;
+    case RTCFecProtectionMode::kFixed:
+      map[EncodableValue("mode")] = EncodableValue("fixed");
+      break;
+    case RTCFecProtectionMode::kMinimum:
+      map[EncodableValue("mode")] = EncodableValue("minimum");
+      break;
+    case RTCFecProtectionMode::kDisabled:
+      map[EncodableValue("mode")] = EncodableValue("disabled");
+      break;
+  }
+  map[EncodableValue("protectionFactor")] =
+      EncodableValue(protection->protection_factor());
+  if (protection->has_key_frame_protection_factor()) {
+    map[EncodableValue("keyFrameProtectionFactor")] =
+        EncodableValue(protection->key_frame_protection_factor());
+  }
+  if (protection->has_max_fec_frames()) {
+    map[EncodableValue("maxFecFrames")] =
+        EncodableValue(protection->max_fec_frames());
+  }
+  return map;
+}
+
+}  // namespace
+
+void FlutterPeerConnection::RtpSenderSetFecProtection(
+    RTCPeerConnection* pc,
+    std::string rtpSenderId,
+    const EncodableValue& fecProtection,
+    std::unique_ptr<MethodResultProxy> result) {
+  std::shared_ptr<MethodResultProxy> result_ptr(result.release());
+
+  auto sender = base_->GetRtpSenderById(pc, rtpSenderId);
+  if (nullptr == sender.get()) {
+    result_ptr->Error("rtpSenderSetFecProtection", "sender is null");
+    return;
+  }
+
+  scoped_refptr<RTCRtpFecProtection> protection;
+  if (TypeIs<EncodableMap>(fecProtection)) {
+    std::string error;
+    if (!FecProtectionFromMap(GetValue<EncodableMap>(fecProtection), protection,
+                              error)) {
+      result_ptr->Error("rtpSenderSetFecProtection",
+                        "invalid fecProtection: " + error);
+      return;
+    }
+  } else if (!fecProtection.IsNull()) {
+    result_ptr->Error("rtpSenderSetFecProtection",
+                      "invalid fecProtection: not a map");
+    return;
+  }
+
+  auto parameters = sender->parameters();
+  parameters->set_fec_protection(protection);
+  if (!sender->set_parameters(parameters)) {
+    result_ptr->Error("rtpSenderSetFecProtection", "setParameters failed");
+    return;
+  }
+  result_ptr->Success();
+}
+
+void FlutterPeerConnection::RtpSenderGetFecProtection(
+    RTCPeerConnection* pc,
+    std::string rtpSenderId,
+    std::unique_ptr<MethodResultProxy> result) {
+  std::shared_ptr<MethodResultProxy> result_ptr(result.release());
+
+  auto sender = base_->GetRtpSenderById(pc, rtpSenderId);
+  if (nullptr == sender.get()) {
+    result_ptr->Error("rtpSenderGetFecProtection", "sender is null");
+    return;
+  }
+
+  auto protection = sender->parameters()->fec_protection();
+  EncodableMap response;
+  response[EncodableValue("fecProtection")] =
+      protection.get() == nullptr
+          ? EncodableValue()
+          : EncodableValue(FecProtectionToMap(protection));
+  result_ptr->Success(EncodableValue(response));
+}
+
 void FlutterPeerConnection::RtpTransceiverStop(
     RTCPeerConnection* pc,
     std::string transceiverId,
@@ -912,6 +1063,23 @@ void FlutterPeerConnection::RtpTransceiverGetCurrentDirection(
   EncodableMap map;
   map[EncodableValue("result")] = EncodableValue(
       transceiverDirectionString(transceiver->current_direction()));
+  result_ptr->Success(EncodableValue(map));
+}
+
+void FlutterPeerConnection::RtpTransceiverGetDirection(
+    RTCPeerConnection* pc,
+    std::string transceiverId,
+    std::unique_ptr<MethodResultProxy> result) {
+  std::shared_ptr<MethodResultProxy> result_ptr(result.release());
+
+  auto transceiver = getRtpTransceiverById(pc, transceiverId);
+  if (nullptr == transceiver.get()) {
+    result_ptr->Error("rtpTransceiverGetDirection", "transceiver is null");
+    return;
+  }
+  EncodableMap map;
+  map[EncodableValue("result")] =
+      EncodableValue(transceiverDirectionString(transceiver->direction()));
   result_ptr->Success(EncodableValue(map));
 }
 
