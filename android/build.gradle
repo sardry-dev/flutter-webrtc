@@ -196,8 +196,8 @@ abstract class BuildMvRnnoiseAndroidTask extends DefaultTask {
 // compiled from android/src/main/java/org/webrtc/audio/WebRtcAudioRecord.java.
 @CacheableTask
 abstract class PatchWebRtcAudioRecordAarTask extends DefaultTask {
-    private static final String REMOVED_CLASS_NAME = "org/webrtc/audio/WebRtcAudioRecord.class"
-    private static final String REMOVED_CLASS_PREFIX = "org/webrtc/audio/WebRtcAudioRecord$"
+    private static final String REMOVED_CLASS_NAME = 'org/webrtc/audio/WebRtcAudioRecord.class'
+    private static final String REMOVED_CLASS_PREFIX = 'org/webrtc/audio/WebRtcAudioRecord$'
 
     @InputFiles
     @PathSensitive(PathSensitivity.NONE)
@@ -323,6 +323,19 @@ tasks.register("buildMvRnnoiseAndroid", BuildMvRnnoiseAndroidTask) {
     targetDir.set(mvRnnoiseTargetDir)
     jniLibsDir.set(mvRnnoiseJniLibsDir)
     ndkDirectory.set(project.provider { android.ndkDirectory })
+}
+
+
+// Other plugins (e.g. livekit_client) also declare io.github.webrtc-sdk:android
+// directly. Exclude that module from every project's runtime classpath so only
+// the patched AAR shipped by this plugin is packaged; compile classpaths keep
+// the original AAR for plugins that compile against org.webrtc classes.
+rootProject.allprojects { p ->
+    p.configurations.configureEach { c ->
+        if (c.name.endsWith('RuntimeClasspath')) {
+            c.exclude(group: 'io.github.webrtc-sdk', module: 'android')
+        }
+    }
 }
 
 // Original webrtc-sdk AAR, resolved only for the patch task below.
