@@ -727,23 +727,31 @@ class WebRtcAudioRecord {
     if (!nativeCalledStartRecording.compareAndSet(false, true)) {
       throw new IllegalStateException("startRecording called twice without stopRecording");
     }
+    // Native InitRecording() has completed and set frames_per_buffer_ / initialized_
+    // before native calls StartRecording() -> this method. Publish the flag under
+    // nativeDataLock before starting AudioRecordThread so the thread does not skip
+    // the first recorded buffer, but not before the native side is ready
+    // (webrtc-sdk #315/#320).
+    synchronized (nativeDataLock) {
+      nativeCalledInitRecording.set(true);
+    }
     if (audioThread == null) {
+      boolean started = false;
       synchronized(audioRecordStateLock) {
         synchronized (audioThreadStateLock) {
           if (audioThread == null) {
-            if (!startRecordingImpl()) {
-              return false;
-            }
+            started = startRecordingImpl();
+          } else {
+            started = true;
           }
         }
       }
-    }
-    // Native InitRecording() has completed and set frames_per_buffer_ / initialized_
-    // before native calls StartRecording() -> this method. Publish the flag under
-    // nativeDataLock only now so AudioRecordThread cannot call nativeDataIsRecorded()
-    // before the native side is ready (webrtc-sdk #315/#320).
-    synchronized (nativeDataLock) {
-      nativeCalledInitRecording.set(true);
+      if (!started) {
+        synchronized (nativeDataLock) {
+          nativeCalledInitRecording.set(false);
+        }
+        return false;
+      }
     }
     return true;
   }
