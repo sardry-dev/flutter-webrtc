@@ -18,7 +18,8 @@ FlutterWebRTC::FlutterWebRTC(FlutterWebRTCPlugin* plugin)
       FlutterScreenCapture::FlutterScreenCapture(this),
       FlutterDataChannel::FlutterDataChannel(this),
       FlutterFrameCryptor::FlutterFrameCryptor(this),
-      FlutterDataPacketCryptor::FlutterDataPacketCryptor(this) {}
+      FlutterDataPacketCryptor::FlutterDataPacketCryptor(this),
+      FlutterEncodedRelay::FlutterEncodedRelay(this) {}
 
 FlutterWebRTC::~FlutterWebRTC() {}
 
@@ -37,8 +38,15 @@ void FlutterWebRTC::HandleMethodCall(
     // The field trials `enableWARP` and `zeroPlayoutDelay` turn on are read
     // when the peer connection factory is created, so the factory is built
     // here rather than in the constructor.
+    std::vector<std::string> extra_field_trials;
+    for (const EncodableValue& entry : findList(options, "fieldTrials")) {
+      if (TypeIs<std::string>(entry)) {
+        extra_field_trials.push_back(GetValue<std::string>(entry));
+      }
+    }
     EnsureWebRTCInitialized(findBoolean(options, "enableWARP"),
-                            findBoolean(options, "zeroPlayoutDelay"));
+                            findBoolean(options, "zeroPlayoutDelay"),
+                            extra_field_trials);
     result->Success();
     return;
   }
@@ -483,6 +491,13 @@ void FlutterWebRTC::HandleMethodCall(
     const std::string peerConnectionId = findString(params, "peerConnectionId");
     RTCPeerConnection* pc = PeerConnectionForId(peerConnectionId);
     if (pc == nullptr) {
+      if (IsPeerConnectionDisposed(peerConnectionId)) {
+        // The dispose handler already closed the native connection and
+        // released the observer; close() only needs to clear the id.
+        RemovePeerConnectionForId(peerConnectionId);
+        result->Success();
+        return;
+      }
       result->Error("peerConnectionCloseFailed",
                     "peerConnectionClose() peerConnection is null");
       return;
@@ -1395,13 +1410,20 @@ void FlutterWebRTC::HandleMethodCall(
     }
     const EncodableMap params =
         GetValue<EncodableMap>(*method_call.arguments());
-    std::string severityStr = findString(params, "severity");
-    if (severityStr.empty() == false) {
-      RTCLoggingSeverity severity = str2LogSeverity(severityStr);
-      initLoggerCallback(severity);
+    const std::string severityStr = findString(params, "severity");
+    if (severityStr.empty()) {
+      result->Error("Bad Arguments", "severity is required");
+      return;
     }
+    RTCLoggingSeverity severity = str2LogSeverity(severityStr);
+    initLoggerCallback(severity);
+    result->Success();
   } else {
-    if (HandleFrameCryptorMethodCall(method_call, std::move(result), &result)) {
+    if (HandleEncodedRelayMethodCall(method_call, std::move(result),
+                                     &result)) {
+      return;
+    } else if (HandleFrameCryptorMethodCall(method_call, std::move(result),
+                                            &result)) {
       return;
     } else if (HandleDataPacketCryptorMethodCall(method_call, std::move(result),
                                                  &result)) {
@@ -1410,6 +1432,20 @@ void FlutterWebRTC::HandleMethodCall(
       result->NotImplemented();
     }
   }
+}
+
+void FlutterWebRTC::GetDisplayMediaFromEncodedRelay(
+    const std::string& source_id,
+    const EncodableMap& constraints,
+    std::unique_ptr<MethodResultProxy> result) {
+  FlutterEncodedRelay::GetDisplayMediaFromEncodedRelay(
+      source_id, constraints, std::move(result));
+}
+
+void FlutterWebRTC::OnPeerConnectionClosed(
+    const std::string& peer_connection_id) {
+  FlutterEncodedRelay::DisposeEncodedRelaysForPeerConnection(
+      peer_connection_id);
 }
 
 void FlutterWebRTC::initLoggerCallback(RTCLoggingSeverity severity) {
